@@ -1,6 +1,10 @@
 """
 Class Service - Port 8083
-Handles CRUD for gym classes, validates trainer ID from Trainer Service.
+Handles CRUD for gym classes.
+
+Inter-Service Communication:
+  Verification  → Trainer Service (8082): confirm trainer_id exists when creating/updating a class (EXISTING)
+  Resource Dep. → Equipment Service (8084): check equipment availability and condition for a class
 """
 
 from fastapi import FastAPI, HTTPException, Depends
@@ -21,7 +25,8 @@ app = FastAPI(
 )
 
 DB_PATH = os.path.join(os.path.dirname(__file__), "classes.db")
-TRAINER_SERVICE_URL = "http://localhost:8082"
+TRAINER_SERVICE_URL   = "http://localhost:8082"
+EQUIPMENT_SERVICE_URL = "http://localhost:8084"
 
 # ─── Database Helpers ─────────────────────────────────────────────────────────
 
@@ -89,7 +94,7 @@ class ClassResponse(BaseModel):
 # ─── Inter-Service Helpers ────────────────────────────────────────────────────
 
 async def verify_trainer_exists(trainer_id: int) -> dict:
-    """Call Trainer Service to confirm the trainer exists."""
+    """[VERIFICATION] Call Trainer Service to confirm the trainer exists."""
     try:
         async with httpx.AsyncClient(timeout=5.0) as client:
             response = await client.get(f"{TRAINER_SERVICE_URL}/trainers/{trainer_id}")
@@ -117,6 +122,33 @@ async def verify_trainer_exists(trainer_id: int) -> dict:
     return response.json()
 
 
+async def fetch_all_equipment() -> List[dict]:
+    """
+    [RESOURCE DEPENDENCY] Call Equipment Service to get the full
+    equipment list for availability/condition checks.
+    """
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            response = await client.get(f"{EQUIPMENT_SERVICE_URL}/equipment")
+    except httpx.ConnectError:
+        raise HTTPException(
+            status_code=503,
+            detail="Equipment Service is unavailable. Cannot check equipment.",
+        )
+    except httpx.TimeoutException:
+        raise HTTPException(
+            status_code=504,
+            detail="Equipment Service timed out.",
+        )
+
+    if response.status_code != 200:
+        raise HTTPException(
+            status_code=response.status_code,
+            detail="Unexpected error from Equipment Service.",
+        )
+    return response.json()
+
+
 # ─── Routes ───────────────────────────────────────────────────────────────────
 
 @app.get("/", tags=["Health"])
@@ -126,7 +158,9 @@ def health_check():
 
 @app.post("/classes", response_model=ClassResponse, status_code=201, tags=["Classes"])
 async def create_class(gym_class: ClassCreate, db: sqlite3.Connection = Depends(get_db)):
+    # [VERIFICATION] Confirm trainer exists in Trainer Service
     await verify_trainer_exists(gym_class.trainer_id)
+
     cursor = db.execute(
         "INSERT INTO classes (name, trainer_id, schedule, capacity) VALUES (?, ?, ?, ?)",
         (gym_class.name, gym_class.trainer_id, gym_class.schedule, gym_class.capacity),
@@ -181,3 +215,42 @@ def delete_class(class_id: int, db: sqlite3.Connection = Depends(get_db)):
     db.execute("DELETE FROM classes WHERE id = ?", (class_id,))
     db.commit()
     return {"detail": f"Class {class_id} deleted successfully."}
+
+
+# ── RESOURCE DEPENDENCY: Equipment Check ────────────────────────────────────
+
+@app.get("/classes/{class_id}/equipment-check", tags=["Classes"])
+async def check_class_equipment(class_id: int, category: str, db: sqlite3.Connection = Depends(get_db)):
+    """
+    Check equipment availability for running a class.
+    - `category`: equipment type needed (e.g., 'Yoga Mat', 'Cardio').
+    Returns available items (quantity > 0) that are NOT in 'Poor' condition.
+    Raises 422 if no usable equipment is found for the given category.
+    """
+    row = db.execute("SELECT * FROM classes WHERE id = ?", (class_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail=f"Class with ID {class_id} not found.")
+
+    # [RESOURCE DEPENDENCY] Fetch all equipment from Equipment Service
+    all_equipment = await fetch_all_equipment()
+
+    # Filter by requested category
+    matching = [e for e in all_equipment if e["category"].lower() == category.lower()]
+    usable   = [e for e in matching if e["quantity"] > 0 and e["condition"] != "Poor"]
+    needs_maintenance = [e for e in matching if e["condition"] == "Poor"]
+
+    if not usable:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"No usable '{category}' equipment available for class '{dict(row)['name']}'. "
+                f"Items needing maintenance: {[e['name'] for e in needs_maintenance]}"
+            ),
+        )
+
+    return {
+        "class": dict(row),
+        "equipment_category_requested": category,
+        "usable_equipment": usable,
+        "equipment_needing_maintenance": needs_maintenance,
+    }
